@@ -1,0 +1,58 @@
+version: '3.8'
+
+services:
+  htn-db-filler-go:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: htn-db-filler-go
+    image: htn-db-filler-go:latest
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      # Database Configuration
+      # IMPORTANT: If your password contains special characters like #, @, :, /, etc.
+      # you MUST URL-encode them:
+      #   # -> %23
+      #   @ -> %40
+      #   : -> %3A
+      #   / -> %2F
+      # Also ensure sslmode=disable is set for local PostgreSQL without SSL
+      SQL_URI: postgresql://htn_user:password@127.0.0.1:5432/htn_database?sslmode=disable
+      
+      # HTND Node Configuration (at least one required)
+      HTND_HOSTS_1: 127.0.0.1:42420
+      # HTND_HOSTS_2: 89.171.13.82:42420
+      
+      # Processing Configuration
+      FIND_START_BLOCK: true
+      BATCH_PROCESSING: true
+      BLOCK_COMMIT_BATCH: 100
+      CLUSTER_SIZE: 5
+      CATCH_UP_CLUSTER_SIZE: 500
+      CLUSTER_WAIT_SECONDS: 1
+      
+      # Balance Configuration
+      BALANCE_ENABLED: true
+      UPDATE_BALANCE_ON_BOOT: false
+      UPDATE_BALANCE_ONLY: false
+      BALANCE_BATCH_SIZE: 25
+      BALANCE_PAUSE_SECONDS: 0.05
+      BALANCE_RPC_TIMEOUT_SECONDS: 180
+      BALANCE_RETRY_MAX_ATTEMPTS: 5
+      BALANCE_THREADED: true
+      
+      # Debug/Logging
+      DEBUG: false
+      PROFILE: false
+      
+      # Legacy Features
+      START_TX_ADDR_MAPPING_UPDATER: false
+
+# Example with URL-encoded password:
+# If your password is "S98wc92123#", use:
+# SQL_URI: postgresql://htn_user:S98wc92123%23@127.0.0.1:5432/htn_database?sslmode=disable
+#
+# Alternatively, if you're using Docker Compose and your password contains #,
+# you MUST quote the value to prevent YAML from treating it as a comment:
+# SQL_URI: "postgresql://htn_user:S98wc92123%23@127.0.0.1:5432/htn_database?sslmode=disable"

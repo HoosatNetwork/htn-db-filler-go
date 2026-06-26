@@ -1,0 +1,56 @@
+# Binaries
+htn-db-filler
+htn-db-filler.exe
+
+# Build artifacts
+*.o
+*.a
+*.so
+
+# Go module cache
+go.mod
+go.sum
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Logs
+*.log
+logs/
+
+# Database files
+*.db
+*.sqlite
+
+# Docker
+.docker/
+
+# Temporary files
+*.tmp
+*.temp
+
+tmp/
+temp/
+
+# Test output
+test/
+
+# Coverage
+coverage.txt
+profile.out
+
+# Dependency directories
+vendor/
+godeps/

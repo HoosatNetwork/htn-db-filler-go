@@ -1,0 +1,116 @@
+# HTN Database Filler Configuration
+# This is a sample configuration file
+# All settings can also be specified via environment variables
+
+# Database configuration
+database:
+  # PostgreSQL connection string
+  # Format: postgresql://user:password@host:port/database?sslmode=disable
+  uri: "postgresql://user:password@127.0.0.1:5432/htndb?sslmode=disable"
+
+# HTND node configuration
+htnd:
+  # List of HTND node hosts (host:port format)
+  # At least one host is required
+  hosts:
+    - "127.0.0.1:42420"
+    # - "node2.example.com:42420"
+    # - "node3.example.com:42420"
+
+# Processing configuration
+processing:
+  # Starting block hash (optional)
+  # If not specified, will start from genesis or the highest block in DB
+  start_hash: ""
+  
+  # Find the highest processed block from database on startup
+  find_start_block: false
+  
+  # Enable batch transaction processing
+  batch_processing: true
+  
+  # Number of blocks to commit per database batch
+  block_commit_batch: 100
+  
+  # Number of blocks to fetch per cluster during normal operation
+  cluster_size: 5
+  
+  # Number of blocks to fetch per cluster during catch-up
+  catch_up_cluster_size: 500
+  
+  # Wait time between clusters when synced (in seconds)
+  cluster_wait_seconds: 1
+  
+  # Maximum allowed time drift for blocks (in seconds)
+  max_time_drift_seconds: 1800
+
+# Balance configuration
+balance:
+  # Enable balance processing
+  enabled: true
+  
+  # Update all balances on startup
+  update_on_boot: true
+  
+  # Run only balance updates (no block processing)
+  only_mode: false
+  
+  # Refresh interval for only mode (in seconds)
+  only_refresh_seconds: 1800
+  
+  # Number of addresses per batch
+  batch_size: 25
+  
+  # Pause between balance updates (in seconds)
+  pause_seconds: 0.05
+  
+  # RPC timeout for balance queries (in seconds)
+  rpc_timeout_seconds: 180
+  
+  # Retry configuration
+  retry:
+    max_attempts: 5
+    base_delay_seconds: 1
+    max_delay_seconds: 60
+  
+  # Deadlock handling
+  deadlock:
+    retries: 5
+    backoff_seconds: 0.2
+  
+  # Use background threads for balance updates
+  threaded: true
+
+# Transaction mapping configuration (legacy)
+transaction_mapping:
+  # Batch size for transaction-address mapping
+  batch_size: 100
+  
+  # Limit for mapping updates
+  limit: 500
+  
+  # Maximum retries for mapping updates
+  retries: 3
+  
+  # Lock timeout (in milliseconds)
+  lock_timeout_ms: 200
+  
+  # Statement timeout (in milliseconds)
+  statement_timeout_ms: 5000
+
+# Logging configuration
+logging:
+  # Enable debug logging
+  debug: false
+  
+  # Enable profiling
+  profile: false
+
+# Virtual chain configuration
+virtual_chain:
+  # B-tree size for virtual chain processing
+  b_tree_size: 2500
+
+# Optional: Enable legacy transaction-address mapping updater
+# This is disabled by default as it's been replaced by more efficient methods
+legacy_mapping_updater: false
