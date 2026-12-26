@@ -879,16 +879,6 @@ func (m *HTNDMultiClient) GetUTXOIndexedClient() *HTNDClient {
 	return nil
 }
 
-// GetSyncedClient returns a client that is synced
-func (m *HTNDMultiClient) GetSyncedClient() *HTNDClient {
-	for _, client := range m.clients {
-		if client.IsSynced() {
-			return client
-		}
-	}
-	return nil
-}
-
 // Request sends a request using the multi-client
 func (m *HTNDMultiClient) Request(ctx context.Context, command string, params interface{}) ([]byte, error) {
 	client := m.GetUTXOIndexedClient()
@@ -949,11 +939,17 @@ func (m *HTNDMultiClient) GetBalance(ctx context.Context, address string) (*Bala
 	return client.GetBalance(ctx, address)
 }
 
-// WaitForSync waits for at least one client to be synced
+// WaitForSync waits for the client that the filler uses to be synced
 // If already synced, returns immediately
 func (m *HTNDMultiClient) WaitForSync(ctx context.Context, checkInterval time.Duration) error {
+	// The filler sends its requests to this client only
+	used := m.GetUTXOIndexedClient()
+	if used == nil {
+		return fmt.Errorf("no UTXO indexed clients available")
+	}
+
 	// Check immediately first
-	if m.GetSyncedClient() != nil {
+	if used.IsSynced() {
 		return nil
 	}
 
@@ -968,6 +964,16 @@ func (m *HTNDMultiClient) WaitForSync(ctx context.Context, checkInterval time.Du
 		case <-time.After(checkInterval):
 			// Log status of all clients
 			for i, client := range m.clients {
+				// The value read at connect time is old by now
+				if client == used {
+					info, err := client.GetInfo(timeoutCtx)
+					if err != nil {
+						logger.Warn("Failed to get HTND node info", zap.String("host", client.host), zap.Error(err))
+					} else {
+						client.isSynced = info.IsSynced
+					}
+				}
+
 				status := "not synced"
 				if client.IsSynced() {
 					status = "SYNCED"
@@ -982,7 +988,7 @@ func (m *HTNDMultiClient) WaitForSync(ctx context.Context, checkInterval time.Du
 					zap.String("status", status))
 			}
 
-			if m.GetSyncedClient() != nil {
+			if used.IsSynced() {
 				return nil
 			}
 			logger.Info("Waiting for HTND node to sync...")
