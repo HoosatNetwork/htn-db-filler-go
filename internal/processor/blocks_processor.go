@@ -52,8 +52,6 @@ type BlocksProcessor struct {
 	queueMutex sync.Mutex
 
 	// Worker pools
-	blockWorkers   int
-	txWorkers      int
 	balanceWorkers int
 }
 
@@ -73,8 +71,6 @@ func NewBlocksProcessor(client *rpc.HTNDMultiClient, vcp *VirtualChainProcessor,
 		txsOutputsToAdd:   make([]*db.TransactionOutput, 0),
 		txsInputsToAdd:    make([]*db.TransactionInput, 0),
 		addressesToUpdate: make([]string, 0),
-		blockWorkers:      4,
-		txWorkers:         8,
 		balanceWorkers:    4,
 	}
 }
@@ -85,7 +81,6 @@ func (bp *BlocksProcessor) Loop(ctx context.Context, startHash string) error {
 
 	// Use channels for concurrent processing
 	blockChan := make(chan *BlockInfo, 100)
-	txChan := make(chan *TxInfo, 100)
 	commitChan := make(chan struct{}, 1)
 
 	// Start worker goroutines
@@ -96,11 +91,18 @@ func (bp *BlocksProcessor) Loop(ctx context.Context, startHash string) error {
 	go func() {
 		defer wg.Done()
 		for range commitChan {
-			if err := bp.commitBlocks(ctx); err != nil {
-				blocksLogger.Error("Failed to commit blocks", zap.Error(err))
-			}
+			// The transactions of a block must be stored before the block. The virtual chain processor
+			// marks the transactions a chain block accepted as soon as that block is stored, and then moves
+			// past it, so a transaction stored later would stay unaccepted for good. The blocks are taken
+			// from the queue first, because a block is queued only after its transactions.
+			blocks := bp.takeQueuedBlocks()
 			if err := bp.commitTransactions(); err != nil {
-				blocksLogger.Error("Failed to commit transactions", zap.Error(err))
+				blocksLogger.Error("Failed to commit transactions, keeping them and their blocks queued", zap.Error(err))
+				bp.requeueBlocks(blocks)
+				continue
+			}
+			if err := bp.commitBlocks(ctx, blocks); err != nil {
+				blocksLogger.Error("Failed to commit blocks", zap.Error(err))
 			}
 			// Update balances if enabled
 			if bp.cfg.BalanceEnabled && bp.synced {
@@ -109,46 +111,32 @@ func (bp *BlocksProcessor) Loop(ctx context.Context, startHash string) error {
 		}
 	}()
 
-	// Block processing workers - read from blockChan and add to queue
-	for i := 0; i < bp.blockWorkers; i++ {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-			for blockInfo := range blockChan {
-				if err := bp.AddBlockToQueue(blockInfo.BlockHash, blockInfo.Block); err != nil {
-					blocksLogger.Error("Block worker failed",
-						zap.Int("worker", workerID),
-						zap.String("block", blockInfo.BlockHash[:8]+"..."),
-						zap.Error(err))
-				}
+	// Block processing worker - queues the transactions of a block, then the block. One worker, because the
+	// blocks have to be stored in the order of the walk: a chain block accepts transactions of earlier blocks.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for blockInfo := range blockChan {
+			if err := bp.AddTxToQueue(ctx, blockInfo.BlockHash, blockInfo.Block); err != nil {
+				blocksLogger.Error("Failed to queue transactions",
+					zap.String("block", blockInfo.BlockHash[:8]+"..."),
+					zap.Error(err))
 			}
-		}(i)
-	}
-
-	// Transaction processing workers - read from txChan and add to queue
-	for i := 0; i < bp.txWorkers; i++ {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-			for txInfo := range txChan {
-				if err := bp.AddTxToQueue(ctx, txInfo.BlockHash, txInfo.Block); err != nil {
-					blocksLogger.Error("TX worker failed",
-						zap.Int("worker", workerID),
-						zap.String("block", txInfo.BlockHash[:8]+"..."),
-						zap.Error(err))
-				}
+			if err := bp.AddBlockToQueue(blockInfo.BlockHash, blockInfo.Block); err != nil {
+				blocksLogger.Error("Failed to queue block",
+					zap.String("block", blockInfo.BlockHash[:8]+"..."),
+					zap.Error(err))
 			}
-		}(i)
-	}
+		}
+	}()
 
 	// Start block iterator
-	if err := bp.blockIter(ctx, startHash, blockChan, txChan, commitChan); err != nil {
+	if err := bp.blockIter(ctx, startHash, blockChan, commitChan); err != nil {
 		return err
 	}
 
 	// Close channels to signal workers to stop
 	close(blockChan)
-	close(txChan)
 	close(commitChan)
 
 	// Wait for workers to finish
@@ -163,14 +151,8 @@ type BlockInfo struct {
 	Block     *rpc.Block
 }
 
-// TxInfo contains transaction information
-type TxInfo struct {
-	BlockHash string
-	Block     *rpc.Block
-}
-
 // blockIter iterates through blocks starting from startHash
-func (bp *BlocksProcessor) blockIter(ctx context.Context, startHash string, blockChan chan<- *BlockInfo, txChan chan<- *TxInfo, commitChan chan<- struct{}) error {
+func (bp *BlocksProcessor) blockIter(ctx context.Context, startHash string, blockChan chan<- *BlockInfo, commitChan chan<- struct{}) error {
 	lowHash := startHash
 
 	for {
@@ -242,14 +224,8 @@ func (bp *BlocksProcessor) blockIter(ctx context.Context, startHash string, bloc
 					break
 				}
 
-				// Send block to workers
+				// Send block to the worker
 				blockChan <- &BlockInfo{
-					BlockHash: blockHash,
-					Block:     blockData,
-				}
-
-				// Send transactions to workers
-				txChan <- &TxInfo{
 					BlockHash: blockHash,
 					Block:     blockData,
 				}
@@ -514,13 +490,10 @@ func (bp *BlocksProcessor) containsAddress(address string) bool {
 	return false
 }
 
-// commitBlocks commits queued blocks to the database
-func (bp *BlocksProcessor) commitBlocks(ctx context.Context) error {
+// takeQueuedBlocks empties the block queue and returns the blocks that were in it
+func (bp *BlocksProcessor) takeQueuedBlocks() []*db.Block {
 	bp.queueMutex.Lock()
-	if len(bp.blocksToAdd) == 0 {
-		bp.queueMutex.Unlock()
-		return nil
-	}
+	defer bp.queueMutex.Unlock()
 
 	// Safe extraction while holding the lock
 	blocksToCommit := make([]*db.Block, 0, len(bp.blocksToAdd))
@@ -530,8 +503,18 @@ func (bp *BlocksProcessor) commitBlocks(ctx context.Context) error {
 		}
 	}
 	bp.blocksToAdd = make([]*db.Block, 0)
-	bp.queueMutex.Unlock()
+	return blocksToCommit
+}
 
+// requeueBlocks puts blocks back to the front of the block queue
+func (bp *BlocksProcessor) requeueBlocks(blocks []*db.Block) {
+	bp.queueMutex.Lock()
+	defer bp.queueMutex.Unlock()
+	bp.blocksToAdd = append(blocks, bp.blocksToAdd...)
+}
+
+// commitBlocks commits blocks to the database
+func (bp *BlocksProcessor) commitBlocks(ctx context.Context, blocksToCommit []*db.Block) error {
 	if len(blocksToCommit) == 0 {
 		return nil
 	}
@@ -579,11 +562,12 @@ func (bp *BlocksProcessor) commitBlocks(ctx context.Context) error {
 
 // commitTransactions commits queued transactions to the database
 func (bp *BlocksProcessor) commitTransactions() error {
+	bp.queueMutex.Lock()
 	if len(bp.txsToAdd) == 0 {
+		bp.queueMutex.Unlock()
 		return nil
 	}
 
-	bp.queueMutex.Lock()
 	txs := make([]*db.Transaction, len(bp.txsToAdd))
 	copy(txs, bp.txsToAdd)
 
@@ -603,6 +587,30 @@ func (bp *BlocksProcessor) commitTransactions() error {
 	ctx := context.Background()
 	if err := bp.batchCommitTransactionsWithData(ctx, txs, outputs, inputs); err != nil {
 		blocksLogger.Error("Failed to batch commit transactions with data", zap.Error(err))
+		// Put them back for the next commit. What was queued again in the meantime must not be there twice:
+		// the insert would fail every time.
+		bp.queueMutex.Lock()
+		kept := make(map[string]bool, len(txs))
+		for _, tx := range txs {
+			kept[tx.TransactionID] = true
+		}
+		for _, tx := range bp.txsToAdd {
+			if !kept[tx.TransactionID] {
+				txs = append(txs, tx)
+			}
+		}
+		for _, output := range bp.txsOutputsToAdd {
+			if !kept[output.TransactionID] {
+				outputs = append(outputs, output)
+			}
+		}
+		for _, input := range bp.txsInputsToAdd {
+			if !kept[input.TransactionID] {
+				inputs = append(inputs, input)
+			}
+		}
+		bp.txsToAdd, bp.txsOutputsToAdd, bp.txsInputsToAdd = txs, outputs, inputs
+		bp.queueMutex.Unlock()
 		return err
 	}
 
