@@ -16,6 +16,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 )
 
 var (
@@ -104,6 +105,8 @@ func (c *HTNDClient) connectGRPC(ctx context.Context) error {
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithBlock(),
 		grpc.WithTimeout(30*time.Second),
+		// Notice a node that is gone without closing the connection. HTND allows a ping every 30 seconds.
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: time.Minute, Timeout: 20 * time.Second}),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(4*1024*1024*1024),
 			grpc.MaxCallSendMsgSize(4*1024*1024*1024),
@@ -723,14 +726,31 @@ func (c *HTNDClient) sendGRPCMessage(ctx context.Context, reqMsg *protowire.Hoos
 	c.streamMutex.Lock()
 	defer c.streamMutex.Unlock()
 
+	// A failed stream stays failed, for example after the node was restarted. The connection below it is
+	// re-established on its own, so a new stream is enough.
+	if c.grpcStream == nil {
+		stream, err := c.grpcClient.MessageStream(context.Background())
+		if err != nil {
+			return nil, fmt.Errorf("failed to open gRPC stream: %w", err)
+		}
+		c.grpcStream = stream
+		logger.Info("Opened a new gRPC stream", zap.String("host", c.host), zap.String("port", c.port))
+	}
+
 	// Send request
 	if err := c.grpcStream.Send(reqMsg); err != nil {
+		if err == io.EOF {
+			// The stream was closed. Recv returns the reason and releases the stream.
+			_, err = c.grpcStream.Recv()
+		}
+		c.grpcStream = nil
 		return nil, fmt.Errorf("failed to send gRPC message: %w", err)
 	}
 
 	// Receive response
 	respMsg, err := c.grpcStream.Recv()
 	if err != nil {
+		c.grpcStream = nil
 		if err == io.EOF {
 			return nil, fmt.Errorf("connection closed by server")
 		}
