@@ -40,9 +40,6 @@ processing:
   
   # Wait time between clusters when synced (in seconds)
   cluster_wait_seconds: 1
-  
-  # Maximum allowed time drift for blocks (in seconds)
-  max_time_drift_seconds: 1800
 
 # Balance configuration
 balance:

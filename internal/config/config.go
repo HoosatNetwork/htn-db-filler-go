@@ -59,9 +59,6 @@ type Config struct {
 	Debug              bool
 	Profile            bool
 	StartTxAddrUpdater bool
-
-	// Time drift guard
-	MaxTimeDriftSeconds int64
 }
 
 // Global config instance
@@ -134,9 +131,6 @@ func Init() *Config {
 	v.SetDefault("PROFILE", false)
 	v.SetDefault("START_TX_ADDR_MAPPING_UPDATER", false)
 
-	// Time drift guard
-	v.SetDefault("MAX_TIME_DRIFT_SECONDS", 1800)
-
 	config := &Config{
 		SQLURI:                   v.GetString("SQL_URI"),
 		HTNDHosts:                htndHosts,
@@ -171,7 +165,6 @@ func Init() *Config {
 		Debug:                    v.GetBool("DEBUG"),
 		Profile:                  v.GetBool("PROFILE"),
 		StartTxAddrUpdater:       v.GetBool("START_TX_ADDR_MAPPING_UPDATER"),
-		MaxTimeDriftSeconds:      v.GetInt64("MAX_TIME_DRIFT_SECONDS"),
 	}
 
 	globalConfig = config

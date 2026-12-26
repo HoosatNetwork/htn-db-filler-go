@@ -101,7 +101,6 @@ export BLOCK_COMMIT_BATCH=100
 export CLUSTER_SIZE=5
 export CATCH_UP_CLUSTER_SIZE=500
 export CLUSTER_WAIT_SECONDS=1
-export MAX_TIME_DRIFT_SECONDS=1800
 
 # Balance configuration
 export BALANCE_BATCH_SIZE=25
@@ -155,7 +154,6 @@ docker run -d \
 - `CLUSTER_SIZE`: Number of blocks to fetch per cluster (default: 5)
 - `CATCH_UP_CLUSTER_SIZE`: Cluster size during catch-up (default: 500)
 - `CLUSTER_WAIT_SECONDS`: Wait time between clusters when synced (default: 1)
-- `MAX_TIME_DRIFT_SECONDS`: Maximum allowed time drift for blocks (default: 1800)
 
 ### Balance Configuration
 - `BALANCE_ENABLED`: Enable balance processing (true/false, default: false)

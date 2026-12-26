@@ -29,14 +29,13 @@ func init() {
 
 // BlocksProcessor handles the main block processing loop
 type BlocksProcessor struct {
-	client          *rpc.HTNDMultiClient
-	vcp             *VirtualChainProcessor
-	balance         *BalanceProcessor
-	cfg             *config.Config
-	startHashSet    bool
-	synced          bool
-	lastBlockTime   int64
-	maxTimeDriftSec int64
+	client       *rpc.HTNDMultiClient
+	vcp          *VirtualChainProcessor
+	balance      *BalanceProcessor
+	cfg          *config.Config
+	startHashSet bool
+	synced       bool
+	recentBlocks recentBlocks
 
 	// Queues for batching
 	blocksToAdd     []*db.Block
@@ -66,8 +65,6 @@ func NewBlocksProcessor(client *rpc.HTNDMultiClient, vcp *VirtualChainProcessor,
 		cfg:               cfg,
 		startHashSet:      false,
 		synced:            false,
-		lastBlockTime:     0,
-		maxTimeDriftSec:   cfg.MaxTimeDriftSeconds,
 		blocksToAdd:       make([]*db.Block, 0),
 		txsToAdd:          make([]*db.Transaction, 0),
 		txsOutputsToAdd:   make([]*db.TransactionOutput, 0),
@@ -186,9 +183,9 @@ func (bp *BlocksProcessor) blockIter(ctx context.Context, startHash string, bloc
 				continue
 			}
 
-			tipHash := ""
-			if len(dagInfo.TipHashes) > 0 {
-				tipHash = dagInfo.TipHashes[0]
+			virtualSelectedParent := ""
+			if len(dagInfo.VirtualParentHashes) > 0 {
+				virtualSelectedParent = dagInfo.VirtualParentHashes[0]
 			}
 
 			blocksLogger.Info("Requesting blocks with low hash", zap.String("low_hash", lowHash))
@@ -206,40 +203,37 @@ func (bp *BlocksProcessor) blockIter(ctx context.Context, startHash string, bloc
 				zap.Duration("duration", reqDuration),
 				zap.Int("block_count", len(resp.Blocks)))
 
-			if len(resp.BlockHashes) == 0 {
+			if len(resp.BlockHashes) == 0 || len(resp.Blocks) != len(resp.BlockHashes) {
 				blocksLogger.Info("No blocks received, waiting...")
 				time.Sleep(1 * time.Second)
 				continue
 			}
 
-			blocksLogger.Info("Received blocks",
-				zap.Int("count", len(resp.BlockHashes)),
-				zap.String("tip", tipHash[:8]+"..."))
+			blocksLogger.Info("Received blocks", zap.Int("count", len(resp.BlockHashes)))
+
+			// Find where to continue from. On an error the window is still stored, and requested again.
+			nextHash, missing, err := resumePoint(lowHash, resp, func(hash string, includeTransactions bool) (*rpc.Block, error) {
+				return bp.client.GetBlock(ctx, hash, includeTransactions)
+			})
+			if err != nil {
+				blocksLogger.Warn("No block to continue from, requesting the same blocks again", zap.Error(err))
+				nextHash = lowHash
+			} else if (nextHash == virtualSelectedParent || nextHash == lowHash) && !bp.synced {
+				blocksLogger.Info("Reached the virtual selected parent, generator is synced")
+				bp.synced = true
+			}
+			for _, blockInfo := range missing {
+				resp.BlockHashes = append(resp.BlockHashes, blockInfo.BlockHash)
+				resp.Blocks = append(resp.Blocks, blockInfo.Block)
+			}
 
 			// Process each block
-			advanced := false
 			for i, blockHash := range resp.BlockHashes {
-				if i >= len(resp.Blocks) {
-					break
-				}
-
 				blockData := resp.Blocks[i]
-				blockTime := int64(blockData.Header.Timestamp) / 1000
 
-				// Time drift guard
-				if bp.lastBlockTime > 0 && blockTime < bp.lastBlockTime-bp.maxTimeDriftSec {
-					blocksLogger.Warn("Block has old timestamp, skipping",
-						zap.String("block", blockHash[:8]+"..."),
-						zap.Int64("block_time", blockTime),
-						zap.Int64("last_block_time", bp.lastBlockTime))
+				// The node serves some blocks in more than one window
+				if !bp.recentBlocks.add(blockHash) {
 					continue
-				}
-
-				// Check if this is the tip
-				if blockHash == tipHash {
-					blocksLogger.Info("Found tip hash, generator is synced")
-					bp.synced = true
-					break
 				}
 
 				// Send block to workers
@@ -253,13 +247,6 @@ func (bp *BlocksProcessor) blockIter(ctx context.Context, startHash string, bloc
 					BlockHash: blockHash,
 					Block:     blockData,
 				}
-
-				// Update last seen time
-				if blockTime >= bp.lastBlockTime {
-					bp.lastBlockTime = blockTime
-				}
-
-				advanced = true
 			}
 
 			// Determine cluster size
@@ -274,30 +261,14 @@ func (bp *BlocksProcessor) blockIter(ctx context.Context, startHash string, bloc
 			}
 
 			// Update low_hash
-			if bp.synced {
-				lowHash = tipHash
-				blocksLogger.Info("Synced to tip, waiting",
+			if nextHash == virtualSelectedParent || nextHash == lowHash {
+				blocksLogger.Info("Waiting for new blocks",
 					zap.Duration("wait_duration", bp.cfg.ClusterWaitSeconds))
 				time.Sleep(bp.cfg.ClusterWaitSeconds)
-			} else {
-				if advanced && len(resp.BlockHashes) > 0 {
-					lastHash := resp.BlockHashes[len(resp.BlockHashes)-1]
-					lastTime := int64(resp.Blocks[len(resp.Blocks)-1].Header.Timestamp) / 1000
-					if lastTime >= bp.lastBlockTime-60 {
-						lowHash = lastHash
-						bp.lastBlockTime = lastTime
-					} else {
-						blocksLogger.Warn("Last returned block is old, keeping current low_hash")
-					}
-				} else {
-					blocksLogger.Info("No progress, waiting...")
-					time.Sleep(500 * time.Millisecond)
-				}
 			}
+			lowHash = nextHash
 
-			blocksLogger.Info("New low hash",
-				zap.String("hash", lowHash[:8]+"..."),
-				zap.Int64("last_block_time", bp.lastBlockTime))
+			blocksLogger.Info("New low hash", zap.String("hash", lowHash[:8]+"..."))
 		}
 	}
 }
