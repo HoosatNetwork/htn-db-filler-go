@@ -450,9 +450,7 @@ func InsertTransaction(ctx context.Context, tx *Transaction) error {
 		$1, $2, $3, $4, $5, $6, $7, $8, $9
 	) ON CONFLICT (transaction_id) DO UPDATE SET
 		block_hash = COALESCE(transactions.block_hash, EXCLUDED.block_hash),
-		block_time = COALESCE(transactions.block_time, EXCLUDED.block_time),
-		is_accepted = EXCLUDED.is_accepted,
-		accepting_block_hash = EXCLUDED.accepting_block_hash`
+		block_time = COALESCE(transactions.block_time, EXCLUDED.block_time)`
 
 	_, err := db.ExecContext(ctx, query,
 		tx.SubnetworkID,
@@ -469,6 +467,8 @@ func InsertTransaction(ctx context.Context, tx *Transaction) error {
 }
 
 // InsertTransactionsBatch inserts multiple transactions in a single multi-row query
+// A transaction that is stored already, because another block carries it too, keeps its acceptance: only the
+// virtual chain processor sets and clears that.
 func InsertTransactionsBatch(ctx context.Context, txs []*Transaction) error {
 	if len(txs) == 0 {
 		return nil
@@ -502,9 +502,7 @@ func InsertTransactionsBatch(ctx context.Context, txs []*Transaction) error {
 		is_accepted, accepting_block_hash, payload
 	) VALUES %s ON CONFLICT (transaction_id) DO UPDATE SET
 		block_hash = COALESCE(transactions.block_hash, EXCLUDED.block_hash),
-		block_time = COALESCE(transactions.block_time, EXCLUDED.block_time),
-		is_accepted = EXCLUDED.is_accepted,
-		accepting_block_hash = EXCLUDED.accepting_block_hash`, strings.Join(valueStrings, ","))
+		block_time = COALESCE(transactions.block_time, EXCLUDED.block_time)`, strings.Join(valueStrings, ","))
 
 	_, err := db.ExecContext(ctx, query, valueArgs...)
 	return err
