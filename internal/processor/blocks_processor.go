@@ -573,6 +573,12 @@ func (bp *BlocksProcessor) commitBlocks(ctx context.Context) error {
 		return err
 	}
 
+	for _, block := range blocksToCommit {
+		if block.IsChainBlock {
+			bp.vcp.SetCommittedChainBlock(block.Hash)
+		}
+	}
+
 	blocksLogger.Info("Committed blocks successfully", zap.Int("count", len(blocksToCommit)))
 	return nil
 }

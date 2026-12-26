@@ -3,7 +3,10 @@ package processor
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HoosatNetwork/htn-db-filler-go/internal/db"
@@ -24,8 +27,20 @@ func init() {
 	}
 }
 
+// committedMarginBlueScore is how far below the chain block that BlocksProcessor committed last a block has
+// to be before it counts as walked past: the blocks nearest to it can still be queued.
+const committedMarginBlueScore = 1000
+
+// offChainMessage is in the node's error when it refuses a start block that is too far off the selected
+// parent chain.
+const offChainMessage = "off the selected parent chain"
+
 // VirtualChainProcessor handles virtual chain processing
 type VirtualChainProcessor struct {
+	// committedChainBlock is the chain block BlocksProcessor has committed last since the program started.
+	// The database cannot tell this: it may hold later blocks from an earlier run.
+	committedChainBlock atomic.Pointer[string]
+
 	client      *rpc.HTNDMultiClient
 	startHash   string
 	startBlock  *rpc.Block
@@ -49,6 +64,11 @@ func (vcp *VirtualChainProcessor) SetStartBlock(blockHash string, block *rpc.Blo
 	vcp.startBlock = block
 }
 
+// SetCommittedChainBlock records the chain block that BlocksProcessor has committed last
+func (vcp *VirtualChainProcessor) SetCommittedChainBlock(blockHash string) {
+	vcp.committedChainBlock.Store(&blockHash)
+}
+
 // YieldToDatabase processes the virtual chain and updates the database
 func (vcp *VirtualChainProcessor) YieldToDatabase(ctx context.Context) error {
 	vcp.mutex.Lock()
@@ -65,6 +85,9 @@ func (vcp *VirtualChainProcessor) YieldToDatabase(ctx context.Context) error {
 	resp, err := vcp.client.GetVirtualSelectedParentChain(ctx, vcp.startHash)
 	if err != nil {
 		vcpLogger.Error("Failed to get virtual selected parent chain", zap.Error(err))
+		if strings.Contains(err.Error(), offChainMessage) {
+			return vcp.leaveAbandonedChain(ctx)
+		}
 		return err
 	}
 
@@ -73,6 +96,9 @@ func (vcp *VirtualChainProcessor) YieldToDatabase(ctx context.Context) error {
 	if resp.Error != nil {
 		vcpLogger.Info("getVirtualSelectedParentChain error", zap.String("message", resp.Error.Message))
 		vcp.vcpResponse = nil
+		if strings.Contains(resp.Error.Message, offChainMessage) {
+			return vcp.leaveAbandonedChain(ctx)
+		}
 		time.Sleep(10 * time.Second)
 		return nil
 	}
@@ -91,6 +117,49 @@ func (vcp *VirtualChainProcessor) YieldToDatabase(ctx context.Context) error {
 	return nil
 }
 
+// getBlock reads a block from the node. Over HTTP a block the node does not have comes back as nil without an error.
+func (vcp *VirtualChainProcessor) getBlock(ctx context.Context, hash string) (*rpc.Block, error) {
+	block, err := vcp.client.GetBlock(ctx, hash, false)
+	if err == nil && block == nil {
+		err = fmt.Errorf("block %s not found", hash)
+	}
+	return block, err
+}
+
+// leaveAbandonedChain goes on from a start block that the node refuses because too many chain blocks were
+// removed since it. It walks down that abandoned chain to the block where it left the current one, undoes what
+// its blocks accepted, and moves the start point there.
+func (vcp *VirtualChainProcessor) leaveAbandonedChain(ctx context.Context) error {
+	removed := make([]string, 0)
+	hash := vcp.startHash
+	for {
+		block, err := vcp.getBlock(ctx, hash)
+		if err != nil {
+			return err
+		}
+		if block.VerboseData.IsChainBlock {
+			break
+		}
+		removed = append(removed, hash)
+		hash = block.VerboseData.SelectedParentHash
+	}
+	if err := vcp.updateAcceptedTransactionsWithGroups(ctx, nil, removed); err != nil {
+		return err
+	}
+	vcpLogger.Warn("The start block is on an abandoned chain, switching to the block where it left the current chain",
+		zap.String("from", vcp.startHash), zap.Int("abandoned_chain_blocks", len(removed)), zap.String("to", hash))
+	vcp.setStartHash(hash)
+	return nil
+}
+
+// setStartHash moves the start point and saves it
+func (vcp *VirtualChainProcessor) setStartHash(hash string) {
+	if err := helper.Set("vspc_last_start_hash", hash); err != nil {
+		vcpLogger.Error("Failed to save the start point", zap.Error(err))
+	}
+	vcp.startHash = hash
+}
+
 // acceptedGroup mirrors Python's tuple layout: (acceptingBlockHash, []acceptedTransactionIds)
 type acceptedGroup struct {
 	AcceptingBlockHash string
@@ -106,6 +175,9 @@ func (vcp *VirtualChainProcessor) updateTransactionsInDB(ctx context.Context) er
 	}
 
 	resp := vcp.vcpResponse
+
+	// Read before the blocks are looked up: a block committed after that is not missing
+	committedChainBlock := vcp.committedChainBlock.Load()
 
 	// Mirrors Python's structure: accepted_ids = []
 	acceptedIds := make([]acceptedGroup, 0)
@@ -142,7 +214,7 @@ func (vcp *VirtualChainProcessor) updateTransactionsInDB(ctx context.Context) er
 			blocks, err := db.GetBlocksByHashes(ctx, batch)
 			if err != nil {
 				vcpLogger.Error("Failed to get blocks from database", zap.Error(err))
-				continue
+				return err
 			}
 
 			for _, block := range blocks {
@@ -196,13 +268,41 @@ func (vcp *VirtualChainProcessor) updateTransactionsInDB(ctx context.Context) er
 		// Mark last known/processed as start point for the next query
 		if lastKnownChainBlock != "" {
 			vcpLogger.Info("Setting new start point for VCP", zap.String("hash", lastKnownChainBlock))
-			helper.Set("vspc_last_start_hash", lastKnownChainBlock)
-			vcp.startHash = lastKnownChainBlock
+			vcp.setStartHash(lastKnownChainBlock)
+		} else if len(parentChainBlocks) > 0 {
+			return vcp.skipMissingChainBlocks(ctx, committedChainBlock, parentChainBlocks[len(parentChainBlocks)-1])
 		}
 	} else {
 		vcpLogger.Info("No new accepted transaction IDs found in VCP response")
 	}
 
+	return nil
+}
+
+// skipMissingChainBlocks moves the start point to the last chain block of an answer none of whose blocks is
+// stored. The node limits the length of an answer, so with the start point left where it is, a longer run
+// of missing chain blocks would give the same answer forever. It waits while BlocksProcessor may still
+// store the blocks: it is past them once it has committed a later block of the current chain.
+func (vcp *VirtualChainProcessor) skipMissingChainBlocks(ctx context.Context, committedChainBlock *string, lastReceived string) error {
+	if committedChainBlock == nil {
+		return nil
+	}
+	committed, err := vcp.getBlock(ctx, *committedChainBlock)
+	if err != nil {
+		return err
+	}
+	block, err := vcp.getBlock(ctx, lastReceived)
+	if err != nil {
+		return err
+	}
+	if !committed.VerboseData.IsChainBlock || !block.VerboseData.IsChainBlock ||
+		block.Header.BlueScore+committedMarginBlueScore >= committed.Header.BlueScore {
+		return nil
+	}
+	vcpLogger.Warn("None of the received chain blocks is stored and the block processing is past them, skipping them",
+		zap.String("from", vcp.startHash), zap.String("to", lastReceived),
+		zap.Int64("blue_score", block.Header.BlueScore))
+	vcp.setStartHash(lastReceived)
 	return nil
 }
 
